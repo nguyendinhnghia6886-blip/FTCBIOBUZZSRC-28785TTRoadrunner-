@@ -1,7 +1,7 @@
 package org.firstinspires.ftc.teamcode.tuning;
 
 /** Fits V - kS sign(v) - kV v = kA a, with velocity in encoder ticks/s. */
-final class AccelerationFit {
+public final class AccelerationFit {
     private final double kS, kV, inPerTick;
     private final DirectionFit forward = new DirectionFit();
     private final DirectionFit reverse = new DirectionFit();
@@ -12,22 +12,22 @@ final class AccelerationFit {
         double cross, squares;
 
         double estimate() {
-            return cross / squares;
+            return squares > 0 ? cross / squares : Double.NaN;
         }
     }
 
-    AccelerationFit(double kS, double kV, double inPerTick) {
+    public AccelerationFit(double kS, double kV, double inPerTick) {
         this.kS = kS;
         this.kV = kV;
         this.inPerTick = inPerTick;
     }
 
-    void resetWindow() {
+    public void resetWindow() {
         elapsed = deltaVelocity = residualIntegral = 0;
     }
 
     // Voltage belongs to the motor command held between the two encoder readings.
-    void add(double dt, double v0, double v1, double volts, boolean forwards) {
+    public void add(double dt, double v0, double v1, double volts, boolean forwards) {
         int sign = forwards ? 1 : -1;
         if (!(dt > 0 && dt <= 0.1 && sign * v0 * inPerTick > 1
                 && sign * v1 * inPerTick > 1 && Double.isFinite(volts)
@@ -51,7 +51,7 @@ final class AccelerationFit {
         }
     }
 
-    String rejection() {
+    public String rejection() {
         if (forward.windows < 2 || reverse.windows < 2) {
             return "Thiếu dữ liệu gia tốc (tiến/lùi: " + forward.windows + "/" + reverse.windows + ")";
         }
@@ -65,7 +65,23 @@ final class AccelerationFit {
         return null;
     }
 
-    double estimate() {
+    public double estimate() {
         return (forward.cross + reverse.cross) / (forward.squares + reverse.squares);
+    }
+
+    public int getForwardWindows() {
+        return forward.windows;
+    }
+
+    public int getReverseWindows() {
+        return reverse.windows;
+    }
+
+    public double getForwardEstimate() {
+        return forward.estimate();
+    }
+
+    public double getReverseEstimate() {
+        return reverse.estimate();
     }
 }

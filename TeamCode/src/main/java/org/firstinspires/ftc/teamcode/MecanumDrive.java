@@ -45,6 +45,7 @@ import org.firstinspires.ftc.teamcode.messages.DriveCommandMessage;
 import org.firstinspires.ftc.teamcode.messages.MecanumCommandMessage;
 import org.firstinspires.ftc.teamcode.messages.MecanumLocalizerInputsMessage;
 import org.firstinspires.ftc.teamcode.messages.PoseMessage;
+import org.firstinspires.ftc.teamcode.tuning.auto.core.AutoTuneStorage;
 import org.firstinspires.ftc.teamcode.turret.Drawing;
 
 import java.lang.Math;
@@ -120,28 +121,79 @@ public final class MecanumDrive {
         public double axialVelGain = 0.0;
         public double lateralVelGain = 0.0;
         public double headingVelGain = 0.0; // shared with turn
+
+        // optional reverse trajectory feedback compensation
+        public double reverseLateralGain = 0.0;
+        public double reverseHeadingGain = 0.0;
+
+        // === Straight-line drift & asymmetry compensation (Stage 07) ===
+        // He so can bang toc do tung banh (1.0 = giu nguyen, pham vi an toan 0.85..1.15)
+        public double leftFrontTrim = 1.0;
+        public double leftBackTrim = 1.0;
+        public double rightBackTrim = 1.0;
+        public double rightFrontTrim = 1.0;
+
+        // Bu keo lech ngang thuc te (inch lech ngang +y tren moi inch chay tien/lui)
+        // Dong bo ca DriveLocalizer lan FollowTrajectoryAction de HolonomicController khong danh nhau voi bu.
+        public double forwardLateralDriftRatio = 0.0;
+        public double reverseLateralDriftRatio = 0.0;
+
+        // Bu keo xoay goc theo van toc (rad/s bu tren moi in/s chay tien/lui/strafe)
+        public double forwardYawTrim = 0.0;
+        public double reverseYawTrim = 0.0;
+        public double strafeYawTrim = 0.0;
+
+        // Khau tich phan chong lech goc tinh (anti-windup bam thang IMU)
+        public double headingIGain = 0.0;
+
+        // Opt-in flag: true de MecanumDrive tu nap file autotune_params.json khi khoi tao.
+        // Mac dinh false de tranh ket qua do thu o pit anh huong khi thi dau.
+        public boolean useSavedAutoTuneParams = false;
     }
 
     public static Params PARAMS = new Params();
 
-    public final MecanumKinematics kinematics = new MecanumKinematics(
-            PARAMS.inPerTick * PARAMS.trackWidthTicks, PARAMS.inPerTick / PARAMS.lateralInPerTick);
+    public static final class LastControlSample {
+        public final Pose2d targetPose;
+        public final Pose2d actualPose;
+        public final Pose2d poseError;
+        public final double maxAbsPower;
+        public final double voltage;
+        public final boolean reverseLeg;
+        public final long timestampNs;
 
-    public final TurnConstraints defaultTurnConstraints = new TurnConstraints(
-            PARAMS.maxAngVel, -PARAMS.maxAngAccel, PARAMS.maxAngAccel);
-    public final VelConstraint defaultVelConstraint =
-            new MinVelConstraint(Arrays.asList(
-                    kinematics.new WheelVelConstraint(PARAMS.maxWheelVel),
-                    new AngularVelConstraint(PARAMS.maxAngVel)
-            ));
-    public final AccelConstraint defaultAccelConstraint =
-            new ProfileAccelConstraint(PARAMS.minProfileAccel, PARAMS.maxProfileAccel);
+        public LastControlSample(
+                Pose2d targetPose,
+                Pose2d actualPose,
+                Pose2d poseError,
+                double maxAbsPower,
+                double voltage,
+                boolean reverseLeg,
+                long timestampNs
+        ) {
+            this.targetPose = targetPose;
+            this.actualPose = actualPose;
+            this.poseError = poseError;
+            this.maxAbsPower = maxAbsPower;
+            this.voltage = voltage;
+            this.reverseLeg = reverseLeg;
+            this.timestampNs = timestampNs;
+        }
+    }
+
+    public MecanumKinematics kinematics;
+
+    public TurnConstraints defaultTurnConstraints;
+    public VelConstraint defaultVelConstraint;
+    public AccelConstraint defaultAccelConstraint;
 
     public final DcMotorEx leftFront, leftBack, rightBack, rightFront;
 
     // Optional additional feedback for reverse trajectories on this drive instance.
     public double reverseLateralGain;
     public double reverseHeadingGain;
+
+    private volatile LastControlSample lastControlSample;
 
     public final VoltageSensor voltageSensor;
 
@@ -243,16 +295,33 @@ public final class MecanumDrive {
 
             lastHeading = heading;
 
+            double dx = twist.line.value().x;
+            double dy = twist.line.value().y;
+            double latDriftRatio = dx >= 0.0
+                    ? PARAMS.forwardLateralDriftRatio : PARAMS.reverseLateralDriftRatio;
+            double correctedDy = dy + latDriftRatio * dx;
+
             pose = pose.plus(new Twist2d(
-                    twist.line.value(),
+                    new Vector2d(dx, correctedDy),
                     headingDelta
             ));
 
-            return twist.velocity().value();
+            PoseVelocity2d rawVel = twist.velocity().value();
+            double velDriftRatio = rawVel.linearVel.x >= 0.0
+                    ? PARAMS.forwardLateralDriftRatio : PARAMS.reverseLateralDriftRatio;
+            return new PoseVelocity2d(
+                    new Vector2d(rawVel.linearVel.x, rawVel.linearVel.y + velDriftRatio * rawVel.linearVel.x),
+                    rawVel.angVel
+            );
         }
     }
 
     public MecanumDrive(HardwareMap hardwareMap, Pose2d pose) {
+        if (PARAMS.useSavedAutoTuneParams) {
+            AutoTuneStorage.defaultStorage().loadIntoParamsIfPresent(PARAMS);
+        }
+        refreshFromParams();
+
         LynxFirmware.throwIfModulesAreOutdated(hardwareMap);
 
         for (LynxModule module : hardwareMap.getAll(LynxModule.class)) {
@@ -289,6 +358,56 @@ public final class MecanumDrive {
         FlightRecorder.write("MECANUM_PARAMS", PARAMS);
     }
 
+    public void refreshFromParams() {
+        kinematics = new MecanumKinematics(
+                PARAMS.inPerTick * PARAMS.trackWidthTicks,
+                PARAMS.inPerTick / PARAMS.lateralInPerTick);
+        defaultTurnConstraints = new TurnConstraints(
+                PARAMS.maxAngVel, -PARAMS.maxAngAccel, PARAMS.maxAngAccel);
+        defaultVelConstraint = new MinVelConstraint(Arrays.asList(
+                kinematics.new WheelVelConstraint(PARAMS.maxWheelVel),
+                new AngularVelConstraint(PARAMS.maxAngVel)
+        ));
+        defaultAccelConstraint = new ProfileAccelConstraint(
+                PARAMS.minProfileAccel, PARAMS.maxProfileAccel);
+        reverseLateralGain = PARAMS.reverseLateralGain;
+        reverseHeadingGain = PARAMS.reverseHeadingGain;
+    }
+
+    public LastControlSample getLastControlSample() {
+        return lastControlSample;
+    }
+
+    public void clearLastControlSample() {
+        lastControlSample = null;
+    }
+
+    public void setRawWheelPowers(double lf, double lb, double rb, double rf) {
+        leftFront.setPower(lf);
+        leftBack.setPower(lb);
+        rightBack.setPower(rb);
+        rightFront.setPower(rf);
+    }
+
+    public void setRawDrivePowers(PoseVelocity2d powers) {
+        MecanumKinematics.WheelVelocities<Time> wheelVels = new MecanumKinematics(1).inverse(
+                PoseVelocity2dDual.constant(powers, 1));
+
+        double maxPowerMag = 1;
+        for (DualNum<Time> power : wheelVels.all()) {
+            maxPowerMag = Math.max(maxPowerMag, Math.abs(power.value()));
+        }
+
+        leftFront.setPower(wheelVels.leftFront.get(0) / maxPowerMag);
+        leftBack.setPower(wheelVels.leftBack.get(0) / maxPowerMag);
+        rightBack.setPower(wheelVels.rightBack.get(0) / maxPowerMag);
+        rightFront.setPower(wheelVels.rightFront.get(0) / maxPowerMag);
+    }
+
+    public void stopMotors() {
+        setRawWheelPowers(0.0, 0.0, 0.0, 0.0);
+    }
+
     public void setDrivePowers(PoseVelocity2d powers) {
         MecanumKinematics.WheelVelocities<Time> wheelVels = new MecanumKinematics(1).inverse(
                 PoseVelocity2dDual.constant(powers, 1));
@@ -308,6 +427,9 @@ public final class MecanumDrive {
     public final class FollowTrajectoryAction implements Action {
         public final TimeTrajectory timeTrajectory;
         private double beginTs = -1;
+        private double lastT = 0.0;
+        private double headingIntegral = 0.0;
+        private boolean lastSaturated = false;
 
         private final double[] xPoints, yPoints;
 
@@ -332,9 +454,14 @@ public final class MecanumDrive {
             if (beginTs < 0) {
                 beginTs = Actions.now();
                 t = 0;
+                lastT = 0;
+                headingIntegral = 0.0;
+                lastSaturated = false;
             } else {
                 t = Actions.now() - beginTs;
             }
+            double dt = Math.max(0.0, Math.min(0.1, t - lastT));
+            lastT = t;
 
             if (t >= timeTrajectory.duration) {
                 leftFront.setPower(0);
@@ -349,11 +476,20 @@ public final class MecanumDrive {
             targetPoseWriter.write(new PoseMessage(txWorldTarget.value()));
 
             PoseVelocity2d robotVelRobot = updatePoseEstimate();
+            Pose2d actualPose = localizer.getPose();
+            Pose2d error = txWorldTarget.value().minusExp(actualPose);
+
+            double headingErrRad = error.heading.toDouble();
+            if (PARAMS.headingIGain > 0.0 && dt > 0.0 && !lastSaturated
+                    && Math.abs(headingErrRad) < Math.toRadians(25.0)) {
+                headingIntegral = clamp(headingIntegral + headingErrRad * dt, -0.35, 0.35);
+            }
 
             double lateralGain = PARAMS.lateralGain;
             double headingGain = PARAMS.headingGain;
-            if (txWorldTarget.value().heading.inverse()
-                    .times(txWorldTarget.velocity().value().linearVel).x < 0.0) {
+            boolean isReverseLeg = txWorldTarget.value().heading.inverse()
+                    .times(txWorldTarget.velocity().value().linearVel).x < 0.0;
+            if (isReverseLeg) {
                 lateralGain += reverseLateralGain;
                 headingGain += reverseHeadingGain;
             }
@@ -361,7 +497,9 @@ public final class MecanumDrive {
                     PARAMS.axialGain, lateralGain, headingGain,
                     PARAMS.axialVelGain, PARAMS.lateralVelGain, PARAMS.headingVelGain
             )
-                    .compute(txWorldTarget, localizer.getPose(), robotVelRobot);
+                    .compute(txWorldTarget, actualPose, robotVelRobot);
+
+            command = applyDriftCompensation(command, PARAMS.headingIGain * headingIntegral);
             driveCommandWriter.write(new DriveCommandMessage(command));
 
             MecanumKinematics.WheelVelocities<Time> wheelVels = kinematics.inverse(command);
@@ -369,10 +507,10 @@ public final class MecanumDrive {
 
             final MotorFeedforward feedforward = new MotorFeedforward(PARAMS.kS,
                     PARAMS.kV / PARAMS.inPerTick, PARAMS.kA / PARAMS.inPerTick);
-            double leftFrontPower = feedforward.compute(wheelVels.leftFront) / voltage;
-            double leftBackPower = feedforward.compute(wheelVels.leftBack) / voltage;
-            double rightBackPower = feedforward.compute(wheelVels.rightBack) / voltage;
-            double rightFrontPower = feedforward.compute(wheelVels.rightFront) / voltage;
+            double leftFrontPower = (feedforward.compute(wheelVels.leftFront) / voltage) * clampTrim(PARAMS.leftFrontTrim);
+            double leftBackPower = (feedforward.compute(wheelVels.leftBack) / voltage) * clampTrim(PARAMS.leftBackTrim);
+            double rightBackPower = (feedforward.compute(wheelVels.rightBack) / voltage) * clampTrim(PARAMS.rightBackTrim);
+            double rightFrontPower = (feedforward.compute(wheelVels.rightFront) / voltage) * clampTrim(PARAMS.rightFrontTrim);
             mecanumCommandWriter.write(new MecanumCommandMessage(
                     voltage, leftFrontPower, leftBackPower, rightBackPower, rightFrontPower
             ));
@@ -382,14 +520,22 @@ public final class MecanumDrive {
             rightBack.setPower(rightBackPower);
             rightFront.setPower(rightFrontPower);
 
-            p.put("x", localizer.getPose().position.x);
-            p.put("y", localizer.getPose().position.y);
-            p.put("heading (deg)", Math.toDegrees(localizer.getPose().heading.toDouble()));
+            p.put("x", actualPose.position.x);
+            p.put("y", actualPose.position.y);
+            p.put("heading (deg)", Math.toDegrees(actualPose.heading.toDouble()));
 
-            Pose2d error = txWorldTarget.value().minusExp(localizer.getPose());
             p.put("xError", error.position.x);
             p.put("yError", error.position.y);
-            p.put("headingError (deg)", Math.toDegrees(error.heading.toDouble()));
+            p.put("headingError (deg)", Math.toDegrees(headingErrRad));
+
+            double maxAbsPower = Math.max(
+                    Math.max(Math.abs(leftFrontPower), Math.abs(leftBackPower)),
+                    Math.max(Math.abs(rightBackPower), Math.abs(rightFrontPower))
+            );
+            lastSaturated = maxAbsPower >= 0.98;
+            lastControlSample = new LastControlSample(
+                    txWorldTarget.value(), actualPose, error, maxAbsPower, voltage, isReverseLeg, System.nanoTime()
+            );
 
             // only draw when active; only one drive action should be active at a time
             Canvas c = p.fieldOverlay();
@@ -460,18 +606,29 @@ public final class MecanumDrive {
             double voltage = voltageSensor.getVoltage();
             final MotorFeedforward feedforward = new MotorFeedforward(PARAMS.kS,
                     PARAMS.kV / PARAMS.inPerTick, PARAMS.kA / PARAMS.inPerTick);
-            double leftFrontPower = feedforward.compute(wheelVels.leftFront) / voltage;
-            double leftBackPower = feedforward.compute(wheelVels.leftBack) / voltage;
-            double rightBackPower = feedforward.compute(wheelVels.rightBack) / voltage;
-            double rightFrontPower = feedforward.compute(wheelVels.rightFront) / voltage;
+            double leftFrontPower = (feedforward.compute(wheelVels.leftFront) / voltage) * clampTrim(PARAMS.leftFrontTrim);
+            double leftBackPower = (feedforward.compute(wheelVels.leftBack) / voltage) * clampTrim(PARAMS.leftBackTrim);
+            double rightBackPower = (feedforward.compute(wheelVels.rightBack) / voltage) * clampTrim(PARAMS.rightBackTrim);
+            double rightFrontPower = (feedforward.compute(wheelVels.rightFront) / voltage) * clampTrim(PARAMS.rightFrontTrim);
             mecanumCommandWriter.write(new MecanumCommandMessage(
                     voltage, leftFrontPower, leftBackPower, rightBackPower, rightFrontPower
             ));
 
-            leftFront.setPower(feedforward.compute(wheelVels.leftFront) / voltage);
-            leftBack.setPower(feedforward.compute(wheelVels.leftBack) / voltage);
-            rightBack.setPower(feedforward.compute(wheelVels.rightBack) / voltage);
-            rightFront.setPower(feedforward.compute(wheelVels.rightFront) / voltage);
+            leftFront.setPower(leftFrontPower);
+            leftBack.setPower(leftBackPower);
+            rightBack.setPower(rightBackPower);
+            rightFront.setPower(rightFrontPower);
+
+            Pose2d actualPose = localizer.getPose();
+            Pose2d error = txWorldTarget.value().minusExp(actualPose);
+            p.put("headingError (deg)", Math.toDegrees(error.heading.toDouble()));
+            double maxAbsPower = Math.max(
+                    Math.max(Math.abs(leftFrontPower), Math.abs(leftBackPower)),
+                    Math.max(Math.abs(rightBackPower), Math.abs(rightFrontPower))
+            );
+            lastControlSample = new LastControlSample(
+                    txWorldTarget.value(), actualPose, error, maxAbsPower, voltage, false, System.nanoTime()
+            );
 
             Canvas c = p.fieldOverlay();
             drawPoseHistory(c);
@@ -493,6 +650,52 @@ public final class MecanumDrive {
             c.setStroke("#7C4DFF7A");
             c.fillCircle(turn.beginPose.position.x, turn.beginPose.position.y, 2);
         }
+    }
+
+    private static PoseVelocity2dDual<Time> applyDriftCompensation(
+            PoseVelocity2dDual<Time> command, double headingIBiasRadPerSec) {
+        double vx = command.linearVel.x.value();
+        double vy = command.linearVel.y.value();
+        double latDriftRatio = vx >= 0.0
+                ? PARAMS.forwardLateralDriftRatio : PARAMS.reverseLateralDriftRatio;
+        double yawBias = (vx >= 0.0 ? PARAMS.forwardYawTrim : PARAMS.reverseYawTrim) * Math.abs(vx)
+                + PARAMS.strafeYawTrim * vy
+                + headingIBiasRadPerSec;
+
+        if (latDriftRatio == 0.0 && yawBias == 0.0) {
+            return command;
+        }
+        DualNum<Time> compY = subtractScaledDual(command.linearVel.y, command.linearVel.x, latDriftRatio);
+        DualNum<Time> compW = addConstantToDual(command.angVel, yawBias);
+        return new PoseVelocity2dDual<>(new Vector2dDual<>(command.linearVel.x, compY), compW);
+    }
+
+    private static DualNum<Time> subtractScaledDual(DualNum<Time> base, DualNum<Time> term, double scale) {
+        int n = Math.min(base.size(), term.size());
+        double[] values = new double[n];
+        for (int i = 0; i < n; i++) {
+            values[i] = base.get(i) - scale * term.get(i);
+        }
+        return new DualNum<>(values);
+    }
+
+    private static DualNum<Time> addConstantToDual(DualNum<Time> dual, double offset) {
+        double[] values = new double[dual.size()];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = dual.get(i);
+        }
+        if (values.length > 0) {
+            values[0] += offset;
+        }
+        return new DualNum<>(values);
+    }
+
+    private static double clampTrim(double trim) {
+        return Double.isFinite(trim) ? clamp(trim, 0.85, 1.15) : 1.0;
+    }
+
+    private static double clamp(double v, double lo, double hi) {
+        return Math.max(lo, Math.min(hi, v));
     }
 
     public PoseVelocity2d updatePoseEstimate() {
